@@ -6,7 +6,7 @@
   var THUMB_MAX_DIM = 360;
   var SPRITE_FRAMES = 10;
   var SPRITE_TILE_W = 240;
-  var SPRITE_TILE_H = 135;
+  var SPRITE_TILE_H = 136; /* Even height required for yuv420p scale + pad (prevents pad < input crash on .mpg / 4:3 / vertical) */
   var CACHE_MAX_BYTES = 250 * 1024 * 1024;
   var CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
@@ -44,21 +44,25 @@
     return args;
   }
 
+  function spriteTileFilter() {
+    return 'scale=' + SPRITE_TILE_W + ':' + SPRITE_TILE_H +
+      ':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,setsar=1,' +
+      'pad=' + SPRITE_TILE_W + ':' + SPRITE_TILE_H + ':(ow-iw)/2:(oh-ih)/2:color=#111214';
+  }
+
   function buildSpriteArgs(filePath, outPath, duration, frameCount) {
     var count = Math.max(2, Math.min(SPRITE_FRAMES, frameCount || SPRITE_FRAMES));
     var dur = Math.max(0.5, Number(duration) || 1);
     var args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
     var filters = [];
     var stackInputs = '';
+    var tileVf = spriteTileFilter();
     for (var i = 0; i < count; i++) {
-      var frac = count === 1 ? 0.1 : (0.04 + (i / (count - 1)) * 0.92);
-      var ts = Math.max(0, Math.min(dur - 0.05, dur * frac));
+      /* Stay within 2%..88% so unindexed MPEG-PS (.mpg/.ts) bitrate seeking never overshoots EOF */
+      var frac = count === 1 ? 0.1 : (0.02 + (i / (count - 1)) * 0.86);
+      var ts = Math.max(0, Math.min(dur - 0.1, dur * frac));
       args.push('-ss', ts.toFixed(3), '-i', filePath);
-      filters.push(
-        '[' + i + ':v:0]scale=' + SPRITE_TILE_W + ':' + SPRITE_TILE_H +
-        ':force_original_aspect_ratio=decrease:flags=fast_bilinear,' +
-        'pad=' + SPRITE_TILE_W + ':' + SPRITE_TILE_H + ':(ow-iw)/2:(oh-ih)/2:color=#111214[v' + i + ']'
-      );
+      filters.push('[' + i + ':v:0]' + tileVf + '[v' + i + ']');
       stackInputs += '[v' + i + ']';
     }
     var filterComplex = filters.join(';') + ';' + stackInputs +
@@ -66,6 +70,7 @@
     args.push(
       '-filter_complex', filterComplex,
       '-map', '[out]',
+      '-an', '-sn', '-dn',
       '-frames:v', '1',
       '-strict', 'unofficial',
       '-q:v', '6',
@@ -73,6 +78,45 @@
       '-y', outPath
     );
     return { args: args, count: count, tileW: SPRITE_TILE_W, tileH: SPRITE_TILE_H };
+  }
+
+  /* Single-pass sequential fallback for unindexed/VBR .mpg/.ts/.vob streams or unknown duration */
+  function buildSequentialSpriteArgs(filePath, outPath, duration, frameCount) {
+    var dur = Number(duration) || 0;
+    var count = dur > 0.4
+      ? Math.max(2, Math.min(SPRITE_FRAMES, frameCount || SPRITE_FRAMES))
+      : 6;
+    var args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
+    if (dur >= 30) {
+      args.push('-skip_frame', 'nokey');
+    }
+    var sampleStep = dur > 0.4
+      ? ('fps=' + Math.max(0.02, count / Math.max(1, dur * 0.92)).toFixed(4))
+      : 'thumbnail=10';
+    var vf = sampleStep + ',' + spriteTileFilter() +
+      ',tile=' + count + 'x1,scale=iw:ih:out_range=full,format=yuvj420p';
+    args.push(
+      '-i', filePath,
+      '-map', '0:v:0',
+      '-an', '-sn', '-dn',
+      '-vf', vf,
+      '-frames:v', '1',
+      '-strict', 'unofficial',
+      '-q:v', '6',
+      '-f', 'image2',
+      '-y', outPath
+    );
+    return { args: args, count: count, tileW: SPRITE_TILE_W, tileH: SPRITE_TILE_H };
+  }
+
+  function parseMetaDurationSeconds(meta) {
+    if (!meta || !meta.mediaDuration) return 0;
+    var s = String(meta.mediaDuration).trim();
+    var m = s.match(/^(\d+)[:;](\d+)[:;](\d+)[:;](\d+)$/);
+    if (!m) return 0;
+    var fps = (U && typeof U.parseFpsValue === 'function') ? U.parseFpsValue(meta.fps || '') : 0;
+    if (!(fps > 0)) fps = 25;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + (Number(m[4]) / fps);
   }
 
   function parseFps(str) {
@@ -670,25 +714,39 @@
         } catch (_) {}
 
         var info = await self.probeMedia(node.path);
-        var duration = (info && info.duration > 0) ? info.duration : 0;
-        if (duration <= 0.4) return null;
+        var duration = (info && info.duration > 0) ? info.duration : parseMetaDurationSeconds(node.meta);
+        var wanted = duration > 0.4
+          ? (duration < 3 ? Math.max(3, Math.ceil(duration * 2)) : SPRITE_FRAMES)
+          : 6;
+        var tmpPath = spritePath + '.' + Math.random().toString(36).slice(2, 6) + '.tmp.jpg';
 
-        var wanted = duration < 3 ? Math.max(3, Math.ceil(duration * 2)) : SPRITE_FRAMES;
-        var tmpPath = spritePath + '.tmp.jpg';
-        var built = buildSpriteArgs(node.path, tmpPath, duration, wanted);
-        try {
-          await self._exec(self.ffmpegBin, built.args, 20000);
-          if (self.fs.existsSync(tmpPath) && self.fs.statSync(tmpPath).size > 200) {
-            self.fs.renameSync(tmpPath, spritePath);
-            var outMeta = { frames: built.count, tileW: built.tileW, tileH: built.tileH, duration: duration };
-            try { self.fs.writeFileSync(metaPath, JSON.stringify(outMeta)); } catch (_) {}
-            var res = Object.assign({ url: U.pathToFileUrl(spritePath) }, outMeta);
-            self.memSprite.set(k, res);
-            return res;
+        async function runSpritePlan(built, timeoutMs) {
+          try {
+            await self._exec(self.ffmpegBin, built.args, timeoutMs || 20000);
+            if (self.fs.existsSync(tmpPath) && self.fs.statSync(tmpPath).size > 200) {
+              self.fs.renameSync(tmpPath, spritePath);
+              var outMeta = { frames: built.count, tileW: built.tileW, tileH: built.tileH, duration: duration };
+              try { self.fs.writeFileSync(metaPath, JSON.stringify(outMeta)); } catch (_) {}
+              var res = Object.assign({ url: U.pathToFileUrl(spritePath) }, outMeta);
+              self.memSprite.set(k, res);
+              return res;
+            }
+          } catch (_) {
+            try { if (self.fs.existsSync(tmpPath)) self.fs.unlinkSync(tmpPath); } catch (_2) {}
           }
-        } catch (_) {
-          try { if (self.fs.existsSync(tmpPath)) self.fs.unlinkSync(tmpPath); } catch (_2) {}
+          return null;
         }
+
+        /* 1. Fast multi-seek keyframe sprite */
+        if (duration > 0.4) {
+          var fastRes = await runSpritePlan(buildSpriteArgs(node.path, tmpPath, duration, wanted), 20000);
+          if (fastRes) return fastRes;
+        }
+
+        /* 2. Sequential single-pass tile fallback (handles unindexed .mpg/.ts/.vob & N/A duration) */
+        var seqRes = await runSpritePlan(buildSequentialSpriteArgs(node.path, tmpPath, duration, wanted), 25000);
+        if (seqRes) return seqRes;
+
         return null;
       })();
 
@@ -872,6 +930,7 @@
     makeHashKey: makeHashKey,
     buildThumbArgs: buildThumbArgs,
     buildSpriteArgs: buildSpriteArgs,
+    buildSequentialSpriteArgs: buildSequentialSpriteArgs,
     parseFfmpegInfo: parseFfmpegInfo,
     extractXmpJpegFromText: extractXmpJpegFromText,
     extractXmpThumbnail: extractXmpThumbnail

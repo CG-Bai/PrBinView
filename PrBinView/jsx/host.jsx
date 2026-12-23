@@ -1452,22 +1452,59 @@ if (typeof PrBinViewHost === 'undefined') {
             }
         }
 
+        function countSequenceClips(seq) {
+            var total = 0;
+            try {
+                if (!seq) return 0;
+                var i;
+                if (seq.videoTracks && seq.videoTracks.numTracks) {
+                    for (i = 0; i < seq.videoTracks.numTracks; i++) {
+                        if (seq.videoTracks[i] && seq.videoTracks[i].clips) {
+                            total += seq.videoTracks[i].clips.numItems || 0;
+                        }
+                    }
+                }
+                if (seq.audioTracks && seq.audioTracks.numTracks) {
+                    for (i = 0; i < seq.audioTracks.numTracks; i++) {
+                        if (seq.audioTracks[i] && seq.audioTracks[i].clips) {
+                            total += seq.audioTracks[i].clips.numItems || 0;
+                        }
+                    }
+                }
+            } catch (e) {}
+            return total;
+        }
+
         function captureTimelineBaseline() {
             try {
                 if (!app || !app.project || !app.project.rootItem) {
                     _dropBaseline = null;
                     return ok({ clips: 0 });
                 }
-                rebuildNodeCache();
+                var curDocKey = getDocKey(app.project);
+                var hasCachedMap = (_cachedDocKey === curDocKey);
+                if (hasCachedMap) {
+                    hasCachedMap = false;
+                    var ck;
+                    for (ck in _nodeMap) {
+                        if (_nodeMap.hasOwnProperty(ck)) { hasCachedMap = true; break; }
+                    }
+                }
+                if (!hasCachedMap) rebuildNodeCache();
                 var ids = {};
                 var k;
                 for (k in _nodeMap) {
                     if (_nodeMap.hasOwnProperty(k)) ids[k] = true;
                 }
                 var seqSnap = snapshotActiveSeqClips();
+                var rootCount = 0;
+                try {
+                    rootCount = app.project.rootItem.children ? app.project.rootItem.children.numItems : 0;
+                } catch (eRc) {}
                 _dropBaseline = {
-                    docKey: getDocKey(app.project),
+                    docKey: curDocKey,
                     seqId: seqSnap.seqId,
+                    rootCount: rootCount,
                     ids: ids,
                     clips: seqSnap.map,
                     totalClips: seqSnap.total
@@ -1545,6 +1582,22 @@ if (typeof PrBinViewHost === 'undefined') {
                 var dragged = (payload && isArray(payload.dragged)) ? payload.dragged : [];
                 if (!dragged.length) {
                     return ok({ found: 0, foundClips: 0, swapped: 0, cleaned: 0, errors: [] });
+                }
+
+                /* O(1) fast bail-out (<0.1ms): avoid full project/timeline traversal until a drop actually lands */
+                var curDocKey = getDocKey(app.project);
+                var activeSeqCheck = app.project.activeSequence;
+                var activeSeqKey = activeSeqCheck ? String(activeSeqCheck.sequenceID || activeSeqCheck.name || '') : '';
+                if (_dropBaseline && _dropBaseline.docKey === curDocKey && typeof _dropBaseline.rootCount === 'number') {
+                    var curRootCount = 0;
+                    try {
+                        curRootCount = app.project.rootItem.children ? app.project.rootItem.children.numItems : 0;
+                    } catch (eRc2) {}
+                    var seqMatches = (_dropBaseline.seqId === activeSeqKey);
+                    var curSeqClips = activeSeqCheck ? countSequenceClips(activeSeqCheck) : 0;
+                    if (curRootCount === _dropBaseline.rootCount && seqMatches && curSeqClips === _dropBaseline.totalClips) {
+                        return ok({ found: 0, foundClips: 0, swapped: 0, cleaned: 0, errors: [] });
+                    }
                 }
 
                 var errors = [];

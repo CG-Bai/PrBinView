@@ -310,6 +310,12 @@
         self._highlightDropCard(null);
         var dragging = self.gridEl.querySelectorAll('.card.is-dragging');
         for (var i = 0; i < dragging.length; i++) dragging[i].classList.remove('is-dragging');
+        /* Release CEP keyboard focus after dragging out so Spacebar immediately controls Premiere Timeline playback */
+        try {
+          if (document.activeElement && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+          }
+        } catch (_) {}
         if (self.cb.onDragEnd) self.cb.onDragEnd();
       });
 

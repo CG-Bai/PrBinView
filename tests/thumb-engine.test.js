@@ -25,13 +25,28 @@ test('buildThumbArgs puts fast -ss before -i and includes FFmpeg 9 full-range JP
   assert.ok(args.includes('-strict') && args.includes('unofficial'));
 });
 
-test('buildSpriteArgs builds N fast-seek inputs with hstack filter_complex', function () {
-  var built = T.buildSpriteArgs('D:/movie.mxf', 'C:/tmp/s.jpg', 120, 8);
+test('buildSpriteArgs builds N fast-seek inputs with even yuv420p pad dimensions and sequential tile fallback', function () {
+  var built = T.buildSpriteArgs('D:/movie.mpg', 'C:/tmp/s.jpg', 120, 8);
   assert.equal(built.count, 8);
+  assert.equal(built.tileW % 2, 0, 'tileW must be even for yuv420p pad');
+  assert.equal(built.tileH % 2, 0, 'tileH must be even for yuv420p pad');
   var ssCount = built.args.filter(function (a) { return a === '-ss'; }).length;
   assert.equal(ssCount, 8);
   var fc = built.args[built.args.indexOf('-filter_complex') + 1];
   assert.ok(fc.includes('hstack=inputs=8'));
+  assert.ok(fc.includes('force_divisible_by=2'));
+  assert.ok(fc.includes('setsar=1'));
+
+  var seqKnown = T.buildSequentialSpriteArgs('D:/movie.mpg', 'C:/tmp/seq.jpg', 12, 10);
+  var vfKnown = seqKnown.args[seqKnown.args.indexOf('-vf') + 1];
+  assert.ok(vfKnown.includes('tile=10x1'));
+  assert.ok(vfKnown.includes('force_divisible_by=2'));
+
+  var seqUnknown = T.buildSequentialSpriteArgs('D:/raw.mpg', 'C:/tmp/seq2.jpg', 0, 10);
+  assert.equal(seqUnknown.count, 6);
+  var vfUnknown = seqUnknown.args[seqUnknown.args.indexOf('-vf') + 1];
+  assert.ok(vfUnknown.includes('thumbnail=10'));
+  assert.ok(vfUnknown.includes('tile=6x1'));
 });
 
 test('ThumbEngine cancels queued old-folder jobs immediately on folder switch and fast-paths small web images', async function () {

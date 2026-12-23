@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  var PLUGIN_VERSION = '1.3.12';
+  var PLUGIN_VERSION = '1.3.13';
   var U = window.PrUtils;
   var I18n = window.PrI18n;
   var t = function (key, vars) { return I18n ? I18n.t(key, vars) : key; };
@@ -78,7 +78,9 @@
   var modalResolve = null;
   var activeDropWatch = null;
   var reconcileWatchTimer = 0;
+  var deferredRefreshTimer = 0;
   var reconcilingDrop = false;
+  var quietPollUntil = 0;
   var lastOfflineCheckAt = 0;
   var offlineCheckCursor = 0;
   var lastSigCheckAt = 0;
@@ -759,16 +761,20 @@
     }
     if (!missing.length) return;
 
-    /* Fetch in background without blocking folder switch */
+    /* Fetch in small yielding chunks so Premiere Pro's UI & playback transport never stall */
     var ticket = ++metaTicket;
     var docIdAtStart = state.docId;
     var needMetaSort = isMetaSortColumn(state.sortBy);
-    var CHUNK = 120;
+    var CHUNK = 35;
 
     (async function fetchChunks() {
       var anyUpdated = false;
       for (var offset = 0; offset < missing.length; offset += CHUNK) {
         if (ticket !== metaTicket || state.docId !== docIdAtStart) return;
+        if (activeDropWatch || Date.now() < quietPollUntil) {
+          await new Promise(function (r) { setTimeout(r, 350); });
+          if (ticket !== metaTicket || state.docId !== docIdAtStart) return;
+        }
         var batchIds = missing.slice(offset, offset + CHUNK);
         var map = null;
         try {
@@ -784,6 +790,9 @@
         });
         gridView.patchMetadata(map);
         anyUpdated = true;
+        if (offset + CHUNK < missing.length) {
+          await new Promise(function (r) { setTimeout(r, 85); });
+        }
       }
       if (anyUpdated && needMetaSort && ticket === metaTicket && state.docId === docIdAtStart) {
         renderCurrentFolder({ preserveScroll: true, skipMetaFetch: true });
@@ -970,7 +979,10 @@
       treeView.setData(state.index, state.folderId, projectSwitched);
       renderBreadcrumbs();
       updateNavButtons();
-      renderCurrentFolder({ preserveScroll: !projectSwitched });
+      renderCurrentFolder({
+        preserveScroll: !projectSwitched,
+        skipMetaFetch: !!options.skipMetaFetch
+      });
 
       if (!silent) {
         var total = Math.max(0, state.index.nodes.size - 1);
@@ -988,15 +1000,15 @@
   }
 
   async function pollOnce() {
-    if (document.hidden || state.polling || state.busy || reconcilingDrop || state.modalOpen || state.menuOpen || state.usagePopoverOpen || isAnyInternalDrag() || gridView.renamingId || treeView.renamingId) {
+    if (document.hidden || state.polling || state.busy || activeDropWatch || reconcilingDrop || state.modalOpen || state.menuOpen || state.usagePopoverOpen || isAnyInternalDrag() || gridView.renamingId || treeView.renamingId) {
       return;
     }
     state.polling = true;
     try {
       var now = Date.now();
       var offlineBatch = null;
-      if (state.offlineIds.length > 0) {
-        var checkInterval = (now - state.projectLoadedAt) < 30000 ? 400 : 2000;
+      if (state.offlineIds.length > 0 && now >= quietPollUntil) {
+        var checkInterval = (now - state.projectLoadedAt) < 30000 ? 600 : 2500;
         if ((now - lastOfflineCheckAt) >= checkInterval) {
           lastOfflineCheckAt = now;
           var batchSize = 60;
@@ -1010,13 +1022,13 @@
         }
       }
 
-      var wantSig = state.hasProject && ((now - lastSigCheckAt) >= 450);
+      var wantSig = state.hasProject && now >= quietPollUntil && ((now - lastSigCheckAt) >= 1800);
       if (wantSig) lastSigCheckAt = now;
 
-      if (state.hasProject && ((now - lastLabelSyncAt) >= 6000)) {
+      if (state.hasProject && now >= quietPollUntil && ((now - lastLabelSyncAt) >= 6000)) {
         syncLabelPrefs(false);
       }
-      if (state.hasProject && ((now - lastShortcutSyncAt) >= 6000)) {
+      if (state.hasProject && now >= quietPollUntil && ((now - lastShortcutSyncAt) >= 6000)) {
         syncRevealShortcut(false);
       }
 
@@ -1068,7 +1080,12 @@
         var keepSelSig = tick.selSig || '';
         var keepUsageSig = tick.usageSig || '';
         var keepSelKey = selKey;
-        await refreshProject({ silent: true, force: true });
+        var onlyUsageChanged = usageSigChanged &&
+          tick.docId === state.docId &&
+          tick.dirtySeq === state.dirtySeq &&
+          tick.rootCount === state.rootCount &&
+          !folderCountChanged && !tick.cameOnline && !folderSigChanged && !selSigChanged;
+        await refreshProject({ silent: true, force: true, skipMetaFetch: onlyUsageChanged });
         if (keepFolderSig) state.folderSig = keepFolderSig;
         if (keepSelSig) { state.selSig = keepSelSig; state.lastSigSelKey = keepSelKey; }
         if (keepUsageSig) state.usageSig = keepUsageSig;
@@ -1310,20 +1327,43 @@
   }
 
   function clearReconcileTimers() {
-    clearInterval(reconcileWatchTimer);
+    clearTimeout(reconcileWatchTimer);
     reconcileWatchTimer = 0;
     activeDropWatch = null;
   }
 
+  function scheduleDeferredRefresh(delayMs, skipMetaFetch) {
+    clearTimeout(deferredRefreshTimer);
+    deferredRefreshTimer = setTimeout(function () {
+      deferredRefreshTimer = 0;
+      if (!state.hasProject || state.busy || activeDropWatch || reconcilingDrop) return;
+      refreshProject({ silent: true, force: true, skipMetaFetch: !!skipMetaFetch });
+    }, Math.max(200, Number(delayMs) || 1200));
+  }
+
   function startDropWatch(dropCtx) {
     clearReconcileTimers();
+    clearTimeout(deferredRefreshTimer);
+    deferredRefreshTimer = 0;
     if (!dropCtx || !dropCtx.dragged || !dropCtx.dragged.length) return;
     activeDropWatch = dropCtx;
-    /* CEF fires dragend prematurely when leaving the panel for Premiere's Timeline, so we watch
-       continuously for up to 20 seconds until the dropped clip actually lands in Premiere! */
-    reconcileWatchTimer = setInterval(function () {
+    /* Adaptive lightweight watcher (O(1) bail-out in host.jsx) with 8s cap so Premiere's playback transport never stalls */
+    var backoff = [350, 420, 500, 650, 800, 900];
+    var stepIdx = 0;
+
+    function scheduleNext(customDelay) {
+      if (!activeDropWatch || activeDropWatch !== dropCtx) return;
+      var waitMs = typeof customDelay === 'number'
+        ? customDelay
+        : backoff[Math.min(stepIdx, backoff.length - 1)];
+      stepIdx += 1;
+      reconcileWatchTimer = setTimeout(runCheck, waitMs);
+    }
+
+    async function runCheck() {
+      reconcileWatchTimer = 0;
       var watch = activeDropWatch;
-      if (!watch || watch.handledInternally || !state.hasProject || state.docId !== watch.docId) {
+      if (!watch || watch !== dropCtx || watch.handledInternally || !state.hasProject || state.docId !== watch.docId) {
         clearReconcileTimers();
         return;
       }
@@ -1333,15 +1373,25 @@
         setStatus(t('status.ready'));
         return;
       }
-      if (watch.foundAt && now - watch.foundAt > 2000) {
+      if (watch.foundAt && now - watch.foundAt > 1100) {
         clearReconcileTimers();
         setStatus(t('status.ready'));
         return;
       }
-      if (reconcilingDrop || state.busy) return;
+      if (reconcilingDrop || state.busy) {
+        scheduleNext(300);
+        return;
+      }
+
+      if (watch.baselinePromise) {
+        try { await watch.baselinePromise; } catch (_) {}
+        watch.baselinePromise = null;
+        if (!activeDropWatch || activeDropWatch !== watch || watch.handledInternally) return;
+      }
 
       reconcilingDrop = true;
-      bridge.reconcileDroppedClips(watch.beforeIds, watch.dragged).then(async function (res) {
+      try {
+        var res = await bridge.reconcileDroppedClips(watch.beforeIds, watch.dragged);
         reconcilingDrop = false;
         if (!activeDropWatch || activeDropWatch !== watch) return;
         if (res && res.errors && res.errors.length) {
@@ -1349,22 +1399,32 @@
         }
         if (res && res.swapped > 0) {
           clearReconcileTimers();
-          await refreshProject({ silent: true, force: true });
+          /* Leave Premiere's main thread completely free for ~2.6s so Space / Play responds immediately after drop */
+          quietPollUntil = Date.now() + 2600;
           setStatus(t('msg.dragSwapped', {
             cleaned: res.cleaned > 0 ? t('msg.dragSwappedCleaned', { n: res.cleaned }) : ''
           }));
-        } else if (res && (res.found > 0 || res.foundClips > 0)) {
-          /* Duplicate ProjectItem or TrackItem appeared; keep watching briefly in case placement settles */
+          scheduleDeferredRefresh(1300, true);
+          return;
+        }
+        if (res && (res.found > 0 || res.foundClips > 0)) {
           if (!watch.foundAt) {
             watch.foundAt = Date.now();
-            await refreshProject({ silent: true, force: true });
+            quietPollUntil = Date.now() + 2000;
+            scheduleDeferredRefresh(1300, true);
           }
+          scheduleNext(350);
+          return;
         }
-      }).catch(function (err) {
+        scheduleNext();
+      } catch (err) {
         reconcilingDrop = false;
         setStatus(t('msg.dragSyncFailed', { err: (err && err.message) || err }), true);
-      });
-    }, 220);
+        scheduleNext(800);
+      }
+    }
+
+    scheduleNext(backoff[0]);
   }
 
   async function handleDropToBin(targetBinId, event) {
@@ -3059,6 +3119,9 @@
       if (state.usagePopoverOpen) closeUsagePopover();
     }, { passive: true });
     document.addEventListener('mousedown', function (e) {
+      if (activeDropWatch && activeDropWatch.startedAt && (Date.now() - activeDropWatch.startedAt) > 400) {
+        clearReconcileTimers();
+      }
       if (state.menuOpen && !$('context-menu').contains(e.target) && !$('context-submenu').contains(e.target)) {
         closeContextMenu();
       }
@@ -3275,6 +3338,7 @@
     window.addEventListener('unload', function () {
       clearInterval(pollTimer);
       clearTimeout(arrowHostSyncTimer);
+      clearTimeout(deferredRefreshTimer);
       clearReconcileTimers();
       if (typeof bridge.stopGlobalHotkey === 'function') bridge.stopGlobalHotkey();
       thumbEngine.dispose();
@@ -3347,11 +3411,6 @@
       onDropToBin: handleDropToBin,
       onExternalHover: function (binId) { showExternalDropBanner(binId); },
       onExternalDrop: handleExternalDrop,
-      onCardMouseDown: function () {
-        if (!bridge.isDemo && state.hasProject && !state.busy && !reconcilingDrop) {
-          bridge.captureTimelineBaseline().catch(function () {});
-        }
-      },
       onDragStart: function (ids) {
         clearReconcileTimers();
         var dragged = [];
@@ -3364,13 +3423,18 @@
           }
         }
         if (dragged.length && !bridge.isDemo && state.hasProject) {
+          var basePromise = (!state.busy && !reconcilingDrop)
+            ? bridge.captureTimelineBaseline().catch(function () {})
+            : null;
           startDropWatch({
             docId: state.docId,
             beforeIds: state.index ? Array.from(state.index.nodes.keys()) : [],
             dragged: dragged,
             handledInternally: false,
+            baselinePromise: basePromise,
+            startedAt: Date.now(),
             foundAt: 0,
-            expiresAt: Date.now() + 20000
+            expiresAt: Date.now() + 8000
           });
         }
         setStatus(t('msg.draggingItems', { n: ids.length }));
@@ -3402,9 +3466,9 @@
     /* Background cache pruning (non-blocking) */
     setTimeout(function () { thumbEngine.pruneOldCache(); }, 4000);
 
-    /* Fast, lightweight selection & project change sync (160ms, <1ms ExtendScript cost) */
+    /* Lightweight selection & project change sync (280ms; pauses during drops & playback cooldown) */
     if (!bridge.isDemo) {
-      pollTimer = setInterval(pollOnce, 160);
+      pollTimer = setInterval(pollOnce, 280);
     }
   }
 
